@@ -94,6 +94,7 @@ from lerobot.processor import (
     RobotProcessorPipeline,
     make_default_processors,
 )
+from lerobot.processor.converters import robot_action_observation_to_transition, transition_to_robot_action
 from lerobot.processor.rename_processor import rename_stats
 from lerobot.robots import (  # noqa: F401
     Robot,
@@ -142,6 +143,14 @@ from lerobot.utils.utils import (
 )
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
+from lerobot_robot_rokae.lerobot_robot_rokae.devices.rokae_single_arm.rokae_processor import ExtractCartVelAndGripper
+from lerobot_teleoperator_rokae.lerobot_teleoperator_rokae.devices.spacemouse.spacemouse_processor import GenerateJointPosCmd
+try:
+    from lerobot_robot_rokae.lerobot_robot_rokae.devices.bi_rokae_robot.bi_rokae_processor import ExtractBiCartVelAndGripper
+    from lerobot_teleoperator_rokae.lerobot_teleoperator_rokae.devices.bi_spacemouse.bi_spacemouse_processor import GenerateBiJointPosCmd
+except ImportError:
+    ExtractBiCartVelAndGripper = None
+    GenerateBiJointPosCmd = None
 
 @dataclass
 class DatasetRecordConfig:
@@ -420,6 +429,39 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
 
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
+    if cfg.policy is None:
+                # Check if this is a bimanual system (bi_spacemouse + bi_rokae_robot)
+        is_bimanual = (cfg.teleop is not None and cfg.teleop.type == "bi_spacemouse") or (cfg.robot.type == "bi_rokae_robot")
+
+        if is_bimanual:
+            # Use bimanual processors
+            if ExtractBiCartVelAndGripper is None or GenerateBiJointPosCmd is None:
+                raise ImportError("Bimanual processors not available. Please ensure bi_rokae_processor is properly installed.")
+            left_joint_num = getattr(cfg.robot, "left_joint_num", 7)
+            right_joint_num = getattr(cfg.robot, "right_joint_num", 7)
+            teleop_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
+                steps=[GenerateBiJointPosCmd(left_joint_num=left_joint_num, right_joint_num=right_joint_num)],
+                to_transition=robot_action_observation_to_transition,
+                to_output=transition_to_robot_action,
+            )
+            robot_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
+                steps=[ExtractBiCartVelAndGripper()],
+                to_transition=robot_action_observation_to_transition,
+                to_output=transition_to_robot_action,
+            )
+        else:
+            # Use single arm processors
+            teleop_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
+                steps=[GenerateJointPosCmd()],
+                to_transition=robot_action_observation_to_transition,
+                to_output=transition_to_robot_action,
+            )
+            robot_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
+                steps=[ExtractCartVelAndGripper()],
+                to_transition=robot_action_observation_to_transition,
+                to_output=transition_to_robot_action,
+            )
+
     dataset_features = combine_feature_dicts(
         aggregate_pipeline_dataset_features(
             pipeline=teleop_action_processor,
@@ -518,6 +560,14 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     (recorded_episodes < cfg.dataset.num_episodes - 1) or events["rerecord_episode"]
                 ):
                     log_say("Reset the environment", cfg.play_sounds)
+                    
+                    # Reset robot to drag position if the method exists
+                    if hasattr(robot, "reset_position"):
+                        try:
+                            robot.reset_position()
+                            logging.info("Robot reset to drag position")
+                        except Exception as e:
+                            logging.warning(f"Failed to reset robot position: {e}")
 
                     # reset g1 robot
                     if robot.name == "unitree_g1":
