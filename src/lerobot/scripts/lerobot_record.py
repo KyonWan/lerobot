@@ -331,19 +331,24 @@ def record_loop(
     start_episode_t = time.perf_counter()
     while timestamp < control_time_s:
         start_loop_t = time.perf_counter()
+        t0 = start_loop_t
 
         if events["exit_early"]:
             events["exit_early"] = False
             break
 
         # Get robot observation
+        t1 = time.perf_counter()
         obs = robot.get_observation()
+        t2 = time.perf_counter()
 
         # Applies a pipeline to the raw robot observation, default is IdentityProcessor
         obs_processed = robot_observation_processor(obs)
+        t3 = time.perf_counter()
 
         if policy is not None or dataset is not None:
             observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
+        t4 = time.perf_counter()
 
         # Get action from either policy or teleop
         if policy is not None and preprocessor is not None and postprocessor is not None:
@@ -380,6 +385,7 @@ def record_loop(
                 "The robot won't be at its rest position at the start of the next episode."
             )
             continue
+        t5 = time.perf_counter()
 
         # Applies a pipeline to the action, default is IdentityProcessor
         if policy is not None and act_processed_policy is not None:
@@ -388,25 +394,44 @@ def record_loop(
         else:
             action_values = act_processed_teleop
             robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+        t6 = time.perf_counter()
 
         # Send action to robot
         # Action can eventually be clipped using `max_relative_target`,
         # so action actually sent is saved in the dataset. action = postprocessor.process(action)
         # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
         _sent_action = robot.send_action(robot_action_to_send)
+        t7 = time.perf_counter()
 
         # Write to dataset
         if dataset is not None:
             action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
             frame = {**observation_frame, **action_frame, "task": single_task}
             dataset.add_frame(frame)
+        t8 = time.perf_counter()
 
         if display_data:
             log_rerun_data(
                 observation=obs_processed, action=action_values, compress_images=display_compressed_images
             )
+        t9 = time.perf_counter()
 
         dt_s = time.perf_counter() - start_loop_t
+
+        # 性能分析：记录各个步骤的耗时
+        if dt_s > 0.01:  # 只在明显慢的时候记录详细时间
+            logging.warning(
+                f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
+                f"get_obs={(t2-t1)*1000:.1f}ms, "
+                f"obs_proc={(t3-t2)*1000:.1f}ms, "
+                f"build_frame={(t4-t3)*1000:.1f}ms, "
+                f"get_action={(t5-t4)*1000:.1f}ms, "
+                f"action_proc={(t6-t5)*1000:.1f}ms, "
+                f"send_action={(t7-t6)*1000:.1f}ms, "
+                f"add_frame={(t8-t7)*1000:.1f}ms, "
+                f"log_rerun={(t9-t8)*1000:.1f}ms"
+            )
+
         precise_sleep(max(1 / fps - dt_s, 0.0))
 
         timestamp = time.perf_counter() - start_episode_t
@@ -430,7 +455,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
     if cfg.policy is None:
-                # Check if this is a bimanual system (bi_spacemouse + bi_rokae_robot)
+        # Check if this is a bimanual system (bi_spacemouse + bi_rokae_robot)
         is_bimanual = (cfg.teleop is not None and cfg.teleop.type == "bi_spacemouse") or (cfg.robot.type == "bi_rokae_robot")
 
         if is_bimanual:
