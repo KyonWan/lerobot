@@ -269,6 +269,57 @@ class RecordConfig:
 """
 
 
+def reset_gripper_states(
+    robot: Robot,
+    teleop_action_processor: RobotProcessorPipeline,
+) -> None:
+    """
+    Reset gripper states to initial values before episode starts.
+    Sets physical gripper to initial state and synchronizes processor state.
+    
+    Args:
+        robot: Robot instance
+        teleop_action_processor: Teleoperator action processor pipeline
+    """
+    if GenerateBiJointPosCmd is None:
+        return
+    
+    # Find GenerateBiJointPosCmd step in processor
+    processor_step = None
+    for step in teleop_action_processor.steps:
+        if isinstance(step, GenerateBiJointPosCmd):
+            processor_step = step
+            break
+    
+    if processor_step is None:
+        return
+    
+    # Get initial gripper states from processor configuration
+    left_gripper_state = processor_step.initial_left_gripper_state
+    right_gripper_state = processor_step.initial_right_gripper_state
+    
+    try:
+        # Use dedicated gripper control method if available
+        if hasattr(robot, "set_gripper_states"):
+            robot.set_gripper_states(left_gripper_state, right_gripper_state)
+        else:
+            logging.warning("Robot doesn't have set_gripper_states method, skipping gripper reset")
+            return
+        
+        # Wait for gripper to reach target state
+        time.sleep(0.5)
+        
+        # Synchronize processor state
+        processor_step.reset(
+            left_gripper_state=left_gripper_state,
+            right_gripper_state=right_gripper_state,
+        )
+        
+        logging.info(f"Gripper states reset: left={left_gripper_state}, right={right_gripper_state}")
+    except Exception as e:
+        logging.warning(f"Failed to reset gripper states: {e}")
+
+
 @safe_stop_image_writer
 def record_loop(
     robot: Robot,
@@ -419,18 +470,18 @@ def record_loop(
         dt_s = time.perf_counter() - start_loop_t
 
         # 性能分析：记录各个步骤的耗时
-        if dt_s > 0.01:  # 只在明显慢的时候记录详细时间
-            logging.warning(
-                f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
-                f"get_obs={(t2-t1)*1000:.1f}ms, "
-                f"obs_proc={(t3-t2)*1000:.1f}ms, "
-                f"build_frame={(t4-t3)*1000:.1f}ms, "
-                f"get_action={(t5-t4)*1000:.1f}ms, "
-                f"action_proc={(t6-t5)*1000:.1f}ms, "
-                f"send_action={(t7-t6)*1000:.1f}ms, "
-                f"add_frame={(t8-t7)*1000:.1f}ms, "
-                f"log_rerun={(t9-t8)*1000:.1f}ms"
-            )
+        # if int(time.perf_counter() - start_episode_t) != int(time.perf_counter() - start_episode_t - dt_s):
+        #     logging.warning(
+        #         f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
+        #         f"get_obs={(t2-t1)*1000:.1f}ms, "
+        #         f"obs_proc={(t3-t2)*1000:.1f}ms, "
+        #         f"build_frame={(t4-t3)*1000:.1f}ms, "
+        #         f"get_action={(t5-t4)*1000:.1f}ms, "
+        #         f"action_proc={(t6-t5)*1000:.1f}ms, "
+        #         f"send_action={(t7-t6)*1000:.1f}ms, "
+        #         f"add_frame={(t8-t7)*1000:.1f}ms, "
+        #         f"log_rerun={(t9-t8)*1000:.1f}ms"
+        #     )
 
         precise_sleep(max(1 / fps - dt_s, 0.0))
 
@@ -465,7 +516,11 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
             left_joint_num = getattr(cfg.robot, "left_joint_num", 7)
             right_joint_num = getattr(cfg.robot, "right_joint_num", 7)
             teleop_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
-                steps=[GenerateBiJointPosCmd(left_joint_num=left_joint_num, right_joint_num=right_joint_num)],
+                steps=[GenerateBiJointPosCmd(left_joint_num=left_joint_num,
+                    right_joint_num=right_joint_num,
+                    initial_left_gripper_state=1,
+                    initial_right_gripper_state=1,
+                )],
                 to_transition=robot_action_observation_to_transition,
                 to_output=transition_to_robot_action,
             )
@@ -593,6 +648,10 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                             logging.info("Robot reset to drag position")
                         except Exception as e:
                             logging.warning(f"Failed to reset robot position: {e}")
+
+                    # Reset gripper states for bimanual systems
+                    if is_bimanual and teleop is not None:
+                        reset_gripper_states(robot, teleop_action_processor)
 
                     # reset g1 robot
                     if robot.name == "unitree_g1":
