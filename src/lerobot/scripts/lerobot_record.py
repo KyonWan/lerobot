@@ -143,7 +143,7 @@ from lerobot.utils.utils import (
 )
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
-from lerobot_robot_rokae.lerobot_robot_rokae.devices.rokae_single_arm.rokae_processor import ExtractCartVelAndGripper
+from lerobot_robot_rokae.lerobot_robot_rokae.devices.rokae_robot.rokae_processor import ExtractCartVelAndGripper
 from lerobot_teleoperator_rokae.lerobot_teleoperator_rokae.devices.spacemouse.spacemouse_processor import GenerateJointPosCmd
 try:
     from lerobot_robot_rokae.lerobot_robot_rokae.devices.bi_rokae_robot.bi_rokae_processor import ExtractBiCartVelAndGripper
@@ -276,46 +276,60 @@ def reset_gripper_states(
     """
     Reset gripper states to initial values before episode starts.
     Sets physical gripper to initial state and synchronizes processor state.
+    Supports both single arm and bimanual systems.
     
     Args:
         robot: Robot instance
         teleop_action_processor: Teleoperator action processor pipeline
     """
-    if GenerateBiJointPosCmd is None:
-        return
-    
-    # Find GenerateBiJointPosCmd step in processor
     processor_step = None
+    
+    # Find processor step (bimanual or single arm)
     for step in teleop_action_processor.steps:
-        if isinstance(step, GenerateBiJointPosCmd):
+        if GenerateBiJointPosCmd is not None and isinstance(step, GenerateBiJointPosCmd):
             processor_step = step
+            is_bimanual = True
+            break
+        elif GenerateJointPosCmd is not None and isinstance(step, GenerateJointPosCmd):
+            processor_step = step
+            is_bimanual = False
             break
     
     if processor_step is None:
         return
     
-    # Get initial gripper states from processor configuration
-    left_gripper_state = processor_step.initial_left_gripper_state
-    right_gripper_state = processor_step.initial_right_gripper_state
-    
     try:
-        # Use dedicated gripper control method if available
-        if hasattr(robot, "set_gripper_states"):
-            robot.set_gripper_states(left_gripper_state, right_gripper_state)
+        if is_bimanual:
+            # Bimanual system
+            left_gripper_state = processor_step.initial_left_gripper_state
+            right_gripper_state = processor_step.initial_right_gripper_state
+            
+            if hasattr(robot, "set_gripper_states"):
+                robot.set_gripper_states(left_gripper_state, right_gripper_state)
+            else:
+                logging.warning("Robot doesn't have set_gripper_states method, skipping gripper reset")
+                return
+            
+            processor_step.reset(
+                left_gripper_state=left_gripper_state,
+                right_gripper_state=right_gripper_state,
+            )
+            logging.info(f"Gripper states reset: left={left_gripper_state}, right={right_gripper_state}")
         else:
-            logging.warning("Robot doesn't have set_gripper_states method, skipping gripper reset")
-            return
+            # Single arm system
+            gripper_state = processor_step.initial_gripper_state
+            
+            if hasattr(robot, "set_gripper_state"):
+                robot.set_gripper_state(gripper_state)
+            else:
+                logging.warning("Robot doesn't have set_gripper_state method, skipping gripper reset")
+                return
+            
+            processor_step.reset(gripper_state=gripper_state)
+            logging.info(f"Gripper state reset: {gripper_state}")
         
         # Wait for gripper to reach target state
         time.sleep(0.5)
-        
-        # Synchronize processor state
-        processor_step.reset(
-            left_gripper_state=left_gripper_state,
-            right_gripper_state=right_gripper_state,
-        )
-        
-        logging.info(f"Gripper states reset: left={left_gripper_state}, right={right_gripper_state}")
     except Exception as e:
         logging.warning(f"Failed to reset gripper states: {e}")
 
@@ -531,8 +545,9 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
             )
         else:
             # Use single arm processors
+            joint_num = getattr(cfg.robot, "joint_num")
             teleop_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
-                steps=[GenerateJointPosCmd()],
+                steps=[GenerateJointPosCmd(joint_num=joint_num, initial_gripper_state=1)],
                 to_transition=robot_action_observation_to_transition,
                 to_output=transition_to_robot_action,
             )
@@ -649,8 +664,8 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                         except Exception as e:
                             logging.warning(f"Failed to reset robot position: {e}")
 
-                    # Reset gripper states for bimanual systems
-                    if is_bimanual and teleop is not None:
+                    # Reset gripper states for spacemouse systems (both single arm and bimanual)
+                    if teleop is not None and getattr(teleop, "name", None) in ("spacemouse", "bi_spacemouse"):
                         reset_gripper_states(robot, teleop_action_processor)
 
                     # reset g1 robot
