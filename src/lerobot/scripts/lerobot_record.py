@@ -629,6 +629,9 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
 
         with VideoEncodingManager(dataset):
             recorded_episodes = 0
+            # Reset gripper states once before first episode so first frame has correct state
+            if teleop is not None and getattr(teleop, "name", None) in ("spacemouse", "bi_spacemouse"):
+                reset_gripper_states(robot, teleop_action_processor)
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 log_say(f"Recording episode {dataset.num_episodes}", cfg.play_sounds)
                 record_loop(
