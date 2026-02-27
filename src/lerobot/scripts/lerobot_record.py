@@ -94,7 +94,6 @@ from lerobot.processor import (
     RobotProcessorPipeline,
     make_default_processors,
 )
-from lerobot.processor.converters import robot_action_observation_to_transition, transition_to_robot_action
 from lerobot.processor.rename_processor import rename_stats
 from lerobot.robots import (  # noqa: F401
     Robot,
@@ -143,14 +142,20 @@ from lerobot.utils.utils import (
 )
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
-from lerobot_robot_rokae.lerobot_robot_rokae.devices.rokae_robot.rokae_processor import ExtractCartVelAndGripper
-from lerobot_teleoperator_rokae.lerobot_teleoperator_rokae.devices.spacemouse.spacemouse_processor import GenerateJointPosCmd
+# rokae / spacemouse 支持通过可选插件注入，便于后续与官方脚本同步
 try:
-    from lerobot_robot_rokae.lerobot_robot_rokae.devices.bi_rokae_robot.bi_rokae_processor import ExtractBiCartVelAndGripper
-    from lerobot_teleoperator_rokae.lerobot_teleoperator_rokae.devices.bi_spacemouse.bi_spacemouse_processor import GenerateBiJointPosCmd
+    from lerobot_robot_rokae.lerobot_robot_rokae.record.rokae_record_plugin import (
+        maybe_make_rokae_pipelines,
+        reset_robot_and_grippers,
+    )
 except ImportError:
-    ExtractBiCartVelAndGripper = None
-    GenerateBiJointPosCmd = None
+    maybe_make_rokae_pipelines = None
+    # 如果插件不可用，提供 no-op 占位函数，避免调用处报错
+    def reset_robot_and_grippers(robot, teleop, teleop_action_processor):  # type: ignore
+        pass
+
+import numpy as np
+from scipy.spatial.transform import Rotation as R
 
 @dataclass
 class DatasetRecordConfig:
@@ -269,71 +274,6 @@ class RecordConfig:
 """
 
 
-def reset_gripper_states(
-    robot: Robot,
-    teleop_action_processor: RobotProcessorPipeline,
-) -> None:
-    """
-    Reset gripper states to initial values before episode starts.
-    Sets physical gripper to initial state and synchronizes processor state.
-    Supports both single arm and bimanual systems.
-    
-    Args:
-        robot: Robot instance
-        teleop_action_processor: Teleoperator action processor pipeline
-    """
-    processor_step = None
-    
-    # Find processor step (bimanual or single arm)
-    for step in teleop_action_processor.steps:
-        if GenerateBiJointPosCmd is not None and isinstance(step, GenerateBiJointPosCmd):
-            processor_step = step
-            is_bimanual = True
-            break
-        elif GenerateJointPosCmd is not None and isinstance(step, GenerateJointPosCmd):
-            processor_step = step
-            is_bimanual = False
-            break
-    
-    if processor_step is None:
-        return
-    
-    try:
-        if is_bimanual:
-            # Bimanual system
-            left_gripper_state = processor_step.initial_left_gripper_state
-            right_gripper_state = processor_step.initial_right_gripper_state
-            
-            if hasattr(robot, "set_gripper_states"):
-                robot.set_gripper_states(left_gripper_state, right_gripper_state)
-            else:
-                logging.warning("Robot doesn't have set_gripper_states method, skipping gripper reset")
-                return
-            
-            processor_step.reset(
-                left_gripper_state=left_gripper_state,
-                right_gripper_state=right_gripper_state,
-            )
-            logging.info(f"Gripper states reset: left={left_gripper_state}, right={right_gripper_state}")
-        else:
-            # Single arm system
-            gripper_state = processor_step.initial_gripper_state
-            
-            if hasattr(robot, "set_gripper_state"):
-                robot.set_gripper_state(gripper_state)
-            else:
-                logging.warning("Robot doesn't have set_gripper_state method, skipping gripper reset")
-                return
-            
-            processor_step.reset(gripper_state=gripper_state)
-            logging.info(f"Gripper state reset: {gripper_state}")
-        
-        # Wait for gripper to reach target state
-        time.sleep(0.5)
-    except Exception as e:
-        logging.warning(f"Failed to reset gripper states: {e}")
-
-
 @safe_stop_image_writer
 def record_loop(
     robot: Robot,
@@ -415,6 +355,10 @@ def record_loop(
             observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
         t4 = time.perf_counter()
 
+        # 细分 get_action 阶段的耗时（默认等于 t4，具体分支中再细化）
+        t4_get = t4
+        t4_proc = t4
+
         # Get action from either policy or teleop
         if policy is not None and preprocessor is not None and postprocessor is not None:
             action_values = predict_action(
@@ -431,7 +375,9 @@ def record_loop(
             act_processed_policy: RobotAction = make_robot_action(action_values, dataset.features)
 
         elif policy is None and isinstance(teleop, Teleoperator):
+            t4_get = time.perf_counter()
             act = teleop.get_action()
+            t4_proc = time.perf_counter()
 
             # Applies a pipeline to the raw teleop action, default is IdentityProcessor
             act_processed_teleop = teleop_action_processor((act, obs))
@@ -442,7 +388,9 @@ def record_loop(
             keyboard_action = teleop_keyboard.get_action()
             base_action = robot._from_keyboard_to_base_action(keyboard_action)
             act = {**arm_action, **base_action} if len(base_action) > 0 else arm_action
+            t4_get = time.perf_counter()
             act_processed_teleop = teleop_action_processor((act, obs))
+            t4_proc = t5  # list teleop 模式下暂不细分 pipeline 内部
         else:
             logging.info(
                 "No policy or teleoperator provided, skipping action generation."
@@ -484,18 +432,20 @@ def record_loop(
         dt_s = time.perf_counter() - start_loop_t
 
         # 性能分析：记录各个步骤的耗时
-        # if int(time.perf_counter() - start_episode_t) != int(time.perf_counter() - start_episode_t - dt_s):
-        #     logging.warning(
-        #         f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
-        #         f"get_obs={(t2-t1)*1000:.1f}ms, "
-        #         f"obs_proc={(t3-t2)*1000:.1f}ms, "
-        #         f"build_frame={(t4-t3)*1000:.1f}ms, "
-        #         f"get_action={(t5-t4)*1000:.1f}ms, "
-        #         f"action_proc={(t6-t5)*1000:.1f}ms, "
-        #         f"send_action={(t7-t6)*1000:.1f}ms, "
-        #         f"add_frame={(t8-t7)*1000:.1f}ms, "
-        #         f"log_rerun={(t9-t8)*1000:.1f}ms"
-        #     )
+        if int(time.perf_counter() - start_episode_t) != int(time.perf_counter() - start_episode_t - dt_s):
+            logging.warning(
+                f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
+                f"get_obs={(t2-t1)*1000:.1f}ms, "
+                f"obs_proc={(t3-t2)*1000:.1f}ms, "
+                f"build_frame={(t4-t3)*1000:.1f}ms, "
+                f"get_action_total={(t5-t4)*1000:.1f}ms, "
+                f"get_action_core={(t4_proc-t4_get)*1000:.1f}ms, "
+                f"get_action_pipe={(t5-t4_proc)*1000:.1f}ms, "
+                f"action_proc={(t6-t5)*1000:.1f}ms, "
+                f"send_action={(t7-t6)*1000:.1f}ms, "
+                f"add_frame={(t8-t7)*1000:.1f}ms, "
+                f"log_rerun={(t9-t8)*1000:.1f}ms"
+            )
 
         precise_sleep(max(1 / fps - dt_s, 0.0))
 
@@ -519,43 +469,17 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
 
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
-    if cfg.policy is None:
-        # Check if this is a bimanual system (bi_spacemouse + bi_rokae_robot)
-        is_bimanual = (cfg.teleop is not None and cfg.teleop.type == "bi_spacemouse") or (cfg.robot.type == "bi_rokae_robot")
-
-        if is_bimanual:
-            # Use bimanual processors
-            if ExtractBiCartVelAndGripper is None or GenerateBiJointPosCmd is None:
-                raise ImportError("Bimanual processors not available. Please ensure bi_rokae_processor is properly installed.")
-            left_joint_num = getattr(cfg.robot, "left_joint_num", 7)
-            right_joint_num = getattr(cfg.robot, "right_joint_num", 7)
-            teleop_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
-                steps=[GenerateBiJointPosCmd(left_joint_num=left_joint_num,
-                    right_joint_num=right_joint_num,
-                    initial_left_gripper_state=1,
-                    initial_right_gripper_state=1,
-                )],
-                to_transition=robot_action_observation_to_transition,
-                to_output=transition_to_robot_action,
-            )
-            robot_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
-                steps=[ExtractBiCartVelAndGripper()],
-                to_transition=robot_action_observation_to_transition,
-                to_output=transition_to_robot_action,
-            )
-        else:
-            # Use single arm processors
-            joint_num = getattr(cfg.robot, "joint_num")
-            teleop_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
-                steps=[GenerateJointPosCmd(joint_num=joint_num, initial_gripper_state=1)],
-                to_transition=robot_action_observation_to_transition,
-                to_output=transition_to_robot_action,
-            )
-            robot_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
-                steps=[ExtractCartVelAndGripper()],
-                to_transition=robot_action_observation_to_transition,
-                to_output=transition_to_robot_action,
-            )
+    # rokae 专用覆盖逻辑尽量收敛到插件中，方便以后与官方脚本同步
+    if maybe_make_rokae_pipelines is not None:
+        override = maybe_make_rokae_pipelines(
+            cfg,
+            robot,
+            teleop,
+            teleop_action_processor,
+            robot_action_processor,
+        )
+        if override is not None:
+            teleop_action_processor, robot_action_processor = override
 
     dataset_features = combine_feature_dicts(
         aggregate_pipeline_dataset_features(
@@ -629,9 +553,9 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
 
         with VideoEncodingManager(dataset):
             recorded_episodes = 0
-            # Reset gripper states once before first episode so first frame has correct state
-            if teleop is not None and getattr(teleop, "name", None) in ("spacemouse", "bi_spacemouse"):
-                reset_gripper_states(robot, teleop_action_processor)
+            # 在第一个 episode 之前先将机器人复位到拖拽位姿并同步 gripper 状态（如果支持）
+            reset_robot_and_grippers(robot, teleop, teleop_action_processor)
+            
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 log_say(f"Recording episode {dataset.num_episodes}", cfg.play_sounds)
                 record_loop(
@@ -660,16 +584,8 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     log_say("Reset the environment", cfg.play_sounds)
                     
                     # Reset robot to drag position if the method exists
-                    if hasattr(robot, "reset_position"):
-                        try:
-                            robot.reset_position()
-                            logging.info("Robot reset to drag position")
-                        except Exception as e:
-                            logging.warning(f"Failed to reset robot position: {e}")
-
-                    # Reset gripper states for spacemouse systems (both single arm and bimanual)
-                    if teleop is not None and getattr(teleop, "name", None) in ("spacemouse", "bi_spacemouse"):
-                        reset_gripper_states(robot, teleop_action_processor)
+                    # Reset robot to drag pose (if supported) and synchronize gripper states
+                    reset_robot_and_grippers(robot, teleop, teleop_action_processor)
 
                     # reset g1 robot
                     if robot.name == "unitree_g1":
