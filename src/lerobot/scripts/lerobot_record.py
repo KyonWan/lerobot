@@ -432,20 +432,20 @@ def record_loop(
         dt_s = time.perf_counter() - start_loop_t
 
         # 性能分析：记录各个步骤的耗时
-        if int(time.perf_counter() - start_episode_t) != int(time.perf_counter() - start_episode_t - dt_s):
-            logging.warning(
-                f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
-                f"get_obs={(t2-t1)*1000:.1f}ms, "
-                f"obs_proc={(t3-t2)*1000:.1f}ms, "
-                f"build_frame={(t4-t3)*1000:.1f}ms, "
-                f"get_action_total={(t5-t4)*1000:.1f}ms, "
-                f"get_action_core={(t4_proc-t4_get)*1000:.1f}ms, "
-                f"get_action_pipe={(t5-t4_proc)*1000:.1f}ms, "
-                f"action_proc={(t6-t5)*1000:.1f}ms, "
-                f"send_action={(t7-t6)*1000:.1f}ms, "
-                f"add_frame={(t8-t7)*1000:.1f}ms, "
-                f"log_rerun={(t9-t8)*1000:.1f}ms"
-            )
+        # if int(time.perf_counter() - start_episode_t) != int(time.perf_counter() - start_episode_t - dt_s):
+        #     logging.warning(
+        #         f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
+        #         f"get_obs={(t2-t1)*1000:.1f}ms, "
+        #         f"obs_proc={(t3-t2)*1000:.1f}ms, "
+        #         f"build_frame={(t4-t3)*1000:.1f}ms, "
+        #         f"get_action_total={(t5-t4)*1000:.1f}ms, "
+        #         f"get_action_core={(t4_proc-t4_get)*1000:.1f}ms, "
+        #         f"get_action_pipe={(t5-t4_proc)*1000:.1f}ms, "
+        #         f"action_proc={(t6-t5)*1000:.1f}ms, "
+        #         f"send_action={(t7-t6)*1000:.1f}ms, "
+        #         f"add_frame={(t8-t7)*1000:.1f}ms, "
+        #         f"log_rerun={(t9-t8)*1000:.1f}ms"
+        #     )
 
         precise_sleep(max(1 / fps - dt_s, 0.0))
 
@@ -477,9 +477,10 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
             teleop,
             teleop_action_processor,
             robot_action_processor,
+            robot_observation_processor,
         )
         if override is not None:
-            teleop_action_processor, robot_action_processor = override
+            teleop_action_processor, robot_action_processor, robot_observation_processor = override
 
     dataset_features = combine_feature_dicts(
         aggregate_pipeline_dataset_features(
