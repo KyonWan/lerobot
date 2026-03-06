@@ -72,6 +72,10 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from tests.mocks.mock_robot import MockRobot
 
         return MockRobot(config)
+    elif config.type == "rokae_robot":
+        from lerobot_robot_rokae.lerobot_robot_rokae.devices.rokae_robot.rokae_robot import RokaeRobot
+
+        return RokaeRobot(config)
     else:
         try:
             return cast(Robot, make_device_from_device_class(config))
