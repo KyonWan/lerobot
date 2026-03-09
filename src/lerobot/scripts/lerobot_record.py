@@ -213,7 +213,7 @@ class RecordConfig:
     teleop: TeleoperatorConfig | None = None
     # Whether to control the robot with a policy
     policy: PreTrainedConfig | None = None
-    # Display all cameras on screen
+    # Display all cameras on screen.
     display_data: bool = False
     # Display data on a remote Rerun server
     display_ip: str | None = None
@@ -225,6 +225,9 @@ class RecordConfig:
     play_sounds: bool = True
     # Resume recording on an existing dataset.
     resume: bool = False
+    # When True, log slow loop stats every second even when loop is not slow (for periodic monitoring).
+    # When False, only log when loop exceeds target frame time.
+    log_slow_loop_periodically: bool = False
 
     def __post_init__(self):
         # HACK: We parse again the cli args here to get the pretrained path if there was one.
@@ -298,6 +301,7 @@ def record_loop(
     single_task: str | None = None,
     display_data: bool = False,
     display_compressed_images: bool = False,
+    log_slow_loop_periodically: bool = False,
 ):
     if dataset is not None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
@@ -432,21 +436,26 @@ def record_loop(
 
         dt_s = time.perf_counter() - start_loop_t
 
-        # 性能分析：记录各个步骤的耗时
-        # if int(time.perf_counter() - start_episode_t) != int(time.perf_counter() - start_episode_t - dt_s):
-        #     logging.warning(
-        #         f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
-        #         f"get_obs={(t2-t1)*1000:.1f}ms, "
-        #         f"obs_proc={(t3-t2)*1000:.1f}ms, "
-        #         f"build_frame={(t4-t3)*1000:.1f}ms, "
-        #         f"get_action_total={(t5-t4)*1000:.1f}ms, "
-        #         f"get_action_core={(t4_proc-t4_get)*1000:.1f}ms, "
-        #         f"get_action_pipe={(t5-t4_proc)*1000:.1f}ms, "
-        #         f"action_proc={(t6-t5)*1000:.1f}ms, "
-        #         f"send_action={(t7-t6)*1000:.1f}ms, "
-        #         f"add_frame={(t8-t7)*1000:.1f}ms, "
-        #         f"log_rerun={(t9-t8)*1000:.1f}ms"
-        #     )
+        # 性能分析：循环超时时记录各步骤耗时；若启用 log_slow_loop_periodically 则每秒也记录一次
+        loop_is_slow = dt_s > 1.0 / fps
+        crossed_second_boundary = int(time.perf_counter() - start_episode_t) != int(
+            time.perf_counter() - start_episode_t - dt_s
+        )
+        should_log_slow_loop = loop_is_slow or (log_slow_loop_periodically and crossed_second_boundary)
+        if should_log_slow_loop:
+            logging.warning(
+                f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
+                f"get_obs={(t2-t1)*1000:.1f}ms, "
+                f"obs_proc={(t3-t2)*1000:.1f}ms, "
+                f"build_frame={(t4-t3)*1000:.1f}ms, "
+                f"get_action_total={(t5-t4)*1000:.1f}ms, "
+                f"get_action_core={(t4_proc-t4_get)*1000:.1f}ms, "
+                f"get_action_pipe={(t5-t4_proc)*1000:.1f}ms, "
+                f"action_proc={(t6-t5)*1000:.1f}ms, "
+                f"send_action={(t7-t6)*1000:.1f}ms, "
+                f"add_frame={(t8-t7)*1000:.1f}ms, "
+                f"log_rerun={(t9-t8)*1000:.1f}ms"
+            )
 
         precise_sleep(max(1 / fps - dt_s, 0.0))
 
@@ -464,6 +473,10 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
         if (cfg.display_data and cfg.display_ip is not None and cfg.display_port is not None)
         else cfg.display_compressed_images
     )
+
+    # 将数据集的 fps 传递给 robot 配置（如果 robot 支持 control_loop_fps 字段）
+    if hasattr(cfg.robot, "control_loop_fps"):
+        cfg.robot.control_loop_fps = cfg.dataset.fps
 
     robot = make_robot_from_config(cfg.robot)
     teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
@@ -576,6 +589,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     single_task=cfg.dataset.single_task,
                     display_data=cfg.display_data,
                     display_compressed_images=display_compressed_images,
+                    log_slow_loop_periodically=cfg.log_slow_loop_periodically,
                 )
 
                 # Execute a few seconds without recording to give time to manually reset the environment
@@ -604,6 +618,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                         control_time_s=cfg.dataset.reset_time_s,
                         single_task=cfg.dataset.single_task,
                         display_data=cfg.display_data,
+                        log_slow_loop_periodically=cfg.log_slow_loop_periodically,
                     )
 
                 if events["rerecord_episode"]:
