@@ -13,7 +13,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import dataclasses
+import importlib
 import logging
 import time
 from contextlib import nullcontext
@@ -231,9 +233,20 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
 
     if is_main_process:
         logging.info("Creating policy")
+    ds_meta_for_policy = dataset.meta
+    try:
+        from lerobot_policy_rokae.train_plugin import apply_rokae_slices_to_metadata
+
+        if cfg.policy.type in {"act", "diffusion", "smolvla", "xvla"}:
+            meta_copy = copy.deepcopy(dataset.meta)
+            if apply_rokae_slices_to_metadata(meta_copy, cfg.policy.type):
+                ds_meta_for_policy = meta_copy
+    except ImportError:
+        pass
+
     policy = make_policy(
         cfg=cfg.policy,
-        ds_meta=dataset.meta,
+        ds_meta=ds_meta_for_policy,
         rename_map=cfg.rename_map,
     )
 
@@ -251,7 +264,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     postprocessor_kwargs = {}
     if (cfg.policy.pretrained_path and not cfg.resume) or not cfg.policy.pretrained_path:
         # Only provide dataset_stats when not resuming from saved processor state
-        processor_kwargs["dataset_stats"] = dataset.meta.stats
+        processor_kwargs["dataset_stats"] = ds_meta_for_policy.stats
 
     # For SARM, always provide dataset_meta for progress normalization
     if cfg.policy.type == "sarm":
@@ -261,7 +274,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         processor_kwargs["preprocessor_overrides"] = {
             "device_processor": {"device": device.type},
             "normalizer_processor": {
-                "stats": dataset.meta.stats,
+                "stats": ds_meta_for_policy.stats,
                 "features": {**policy.config.input_features, **policy.config.output_features},
                 "norm_map": policy.config.normalization_mapping,
             },
@@ -271,7 +284,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         }
         postprocessor_kwargs["postprocessor_overrides"] = {
             "unnormalizer_processor": {
-                "stats": dataset.meta.stats,
+                "stats": ds_meta_for_policy.stats,
                 "features": policy.config.output_features,
                 "norm_map": policy.config.normalization_mapping,
             },
@@ -283,6 +296,19 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
         **processor_kwargs,
         **postprocessor_kwargs,
     )
+
+    # Optional plugin hook: let lerobot_policy_rokae compose adaptation preprocessor.
+    try:
+        rokae_train_plugin = importlib.import_module("lerobot_policy_rokae.train_plugin")
+    except ModuleNotFoundError:
+        logging.info("lerobot_policy_rokae is not installed; skip Rokae adaptation compose.")
+    else:
+        preprocessor = rokae_train_plugin.compose_rokae_preprocessor_if_needed(
+            policy_type=cfg.policy.type,
+            dataset_meta_info=dataset.meta.info,
+            preprocessor=preprocessor,
+            logger=logging,
+        )
 
     if is_main_process:
         logging.info("Creating optimizer and scheduler")
