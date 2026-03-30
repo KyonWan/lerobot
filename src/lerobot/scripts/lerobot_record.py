@@ -197,12 +197,18 @@ class DatasetRecordConfig:
     # Video codec for encoding videos. Options: 'h264', 'hevc', 'libsvtav1'.
     # Use 'h264' for faster encoding on systems where AV1 encoding is CPU-heavy.
     vcodec: str = "libsvtav1"
+    # Backend used for encoding image sequences to videos.
+    # 'legacy': keep original LeRobot encoding path.
+    # 'ffmpeg': use direct ffmpeg subprocess encoding.
+    video_encoding_backend: str = "ffmpeg"
     # Rename map for the observation to override the image and state keys
     rename_map: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.single_task is None:
             raise ValueError("You need to provide a task as argument in `single_task`.")
+        if self.video_encoding_backend not in {"legacy", "ffmpeg"}:
+            raise ValueError("`video_encoding_backend` must be either 'legacy' or 'ffmpeg'.")
 
 
 @dataclass
@@ -395,7 +401,7 @@ def record_loop(
             act = {**arm_action, **base_action} if len(base_action) > 0 else arm_action
             t4_get = time.perf_counter()
             act_processed_teleop = teleop_action_processor((act, obs))
-            t4_proc = t5  # list teleop 模式下暂不细分 pipeline 内部
+            t4_proc = time.perf_counter()  # list teleop 模式下暂不细分 pipeline 内部
         else:
             logging.info(
                 "No policy or teleoperator provided, skipping action generation."
@@ -521,6 +527,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                 root=cfg.dataset.root,
                 batch_encoding_size=cfg.dataset.video_encoding_batch_size,
                 vcodec=cfg.dataset.vcodec,
+                video_encoding_backend=cfg.dataset.video_encoding_backend,
             )
 
             if hasattr(robot, "cameras") and len(robot.cameras) > 0:
@@ -543,6 +550,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                 image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * len(robot.cameras),
                 batch_encoding_size=cfg.dataset.video_encoding_batch_size,
                 vcodec=cfg.dataset.vcodec,
+                video_encoding_backend=cfg.dataset.video_encoding_backend,
             )
 
         # Load pretrained policy

@@ -17,6 +17,7 @@ import concurrent.futures
 import contextlib
 import logging
 import shutil
+import subprocess
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -78,6 +79,7 @@ from lerobot.utils.constants import HF_LEROBOT_HOME
 
 CODEBASE_VERSION = "v3.0"
 VALID_VIDEO_CODECS = {"h264", "hevc", "libsvtav1"}
+VALID_VIDEO_ENCODING_BACKENDS = {"legacy", "ffmpeg"}
 
 
 class LeRobotDatasetMetadata:
@@ -541,12 +543,116 @@ class LeRobotDatasetMetadata:
 
 
 def _encode_video_worker(
-    video_key: str, episode_index: int, root: Path, fps: int, vcodec: str = "libsvtav1"
+    video_key: str,
+    episode_index: int,
+    root: Path,
+    fps: int,
+    vcodec: str = "libsvtav1",
+    video_encoding_backend: str = "legacy",
 ) -> Path:
-    temp_path = Path(tempfile.mkdtemp(dir=root)) / f"{video_key}_{episode_index:03d}.mp4"
+    if video_encoding_backend == "legacy":
+        temp_path = Path(tempfile.mkdtemp(dir=root)) / f"{video_key}_{episode_index:03d}.mp4"
+        fpath = DEFAULT_IMAGE_PATH.format(image_key=video_key, episode_index=episode_index, frame_index=0)
+        img_dir = (root / fpath).parent
+        encode_video_frames(img_dir, temp_path, fps, vcodec=vcodec, overwrite=True)
+        shutil.rmtree(img_dir)
+        return temp_path
+
+    if video_encoding_backend != "ffmpeg":
+        raise ValueError(
+            f"Invalid video_encoding_backend '{video_encoding_backend}'. "
+            f"Must be one of: {sorted(VALID_VIDEO_ENCODING_BACKENDS)}"
+        )
+
+    import glob as _glob
+    import os as _os
+    import time as _time
+
+    temp_dir = Path(tempfile.mkdtemp(dir=root))
+    temp_mkv = temp_dir / f"{video_key}_{episode_index:03d}.mkv"
+    temp_path = temp_dir / f"{video_key}_{episode_index:03d}.mp4"
     fpath = DEFAULT_IMAGE_PATH.format(image_key=video_key, episode_index=episode_index, frame_index=0)
     img_dir = (root / fpath).parent
-    encode_video_frames(img_dir, temp_path, fps, vcodec=vcodec, overwrite=True)
+    frame_files = sorted(_glob.glob(str(img_dir / "frame-*.png")))
+    num_frames = len(frame_files)
+
+    concat_list = temp_path.parent / "concat.txt"
+    frame_dur = f"{1/fps:.10f}"
+    with open(concat_list, "w") as f:
+        for fp in frame_files:
+            f.write(f"file '{fp}'\nduration {frame_dur}\n")
+
+    # Ensure ffmpeg is not constrained by the parent's CPU affinity (e.g., taskset -c 4),
+    # while keeping the rest of the Python process pinned if desired.
+    def _ffmpeg_preexec():
+        try:
+            _os.sched_setaffinity(0, set(range(_os.cpu_count() or 1)))
+        except Exception:
+            pass
+
+    if vcodec == "h264":
+        encode_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
+    elif vcodec == "hevc":
+        encode_args = ["-c:v", "libx265", "-preset", "fast", "-crf", "21", "-tag:v", "hvc1"]
+    elif vcodec == "libsvtav1":
+        encode_args = ["-c:v", "libsvtav1", "-preset", "12", "-crf", "30"]
+    else:
+        raise ValueError(f"Unsupported vcodec '{vcodec}' for ffmpeg backend.")
+
+    encode_cmd = [
+        "ffmpeg", "-y",
+        "-nostdin",
+        "-nostats", "-loglevel", "error",
+        "-f", "concat", "-safe", "0",
+        "-i", str(concat_list),
+        *encode_args,
+        "-pix_fmt", "yuv420p",
+        "-g", "2",
+        "-vsync", "cfr",
+        "-r", str(fps),
+        str(temp_mkv),
+    ]
+    logging.info(f"FFmpeg encoding: {video_key} episode {episode_index} ({num_frames} frames)")
+    t0 = _time.time()
+    r1 = subprocess.run(
+        encode_cmd,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        preexec_fn=_ffmpeg_preexec,
+    )
+    t_encode = _time.time() - t0
+
+    concat_list.unlink(missing_ok=True)
+
+    if r1.returncode != 0:
+        raise RuntimeError(f"FFmpeg encode failed for {video_key} ep {episode_index} (returncode={r1.returncode})")
+
+    remux_cmd = [
+        "ffmpeg", "-y",
+        "-nostdin",
+        "-nostats", "-loglevel", "error",
+        "-i", str(temp_mkv),
+        "-c", "copy",
+        "-movflags", "+frag_keyframe+empty_moov",
+        str(temp_path),
+    ]
+    r2 = subprocess.run(
+        remux_cmd,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        preexec_fn=_ffmpeg_preexec,
+    )
+    elapsed = _time.time() - t0
+
+    if r2.returncode != 0:
+        raise RuntimeError(f"FFmpeg remux failed for {video_key} ep {episode_index} (returncode={r2.returncode})")
+
+    temp_mkv.unlink(missing_ok=True)
+
+    logging.info(f"FFmpeg done: {video_key} episode {episode_index} in {elapsed:.1f}s ({num_frames/t_encode:.0f} fps)")
+
     shutil.rmtree(img_dir)
     return temp_path
 
@@ -566,6 +672,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         video_backend: str | None = None,
         batch_encoding_size: int = 1,
         vcodec: str = "libsvtav1",
+        video_encoding_backend: str = "legacy",
     ):
         """
         2 modes are available for instantiating this class, depending on 2 different use cases:
@@ -681,10 +788,18 @@ class LeRobotDataset(torch.utils.data.Dataset):
             vcodec (str, optional): Video codec for encoding videos during recording. Options: 'h264', 'hevc',
                 'libsvtav1'. Defaults to 'libsvtav1'. Use 'h264' for faster encoding on systems where AV1
                 encoding is CPU-heavy.
+            video_encoding_backend (str, optional): Backend used for encoding image frames into videos.
+                'legacy' keeps original LeRobot implementation (`encode_video_frames`), while 'ffmpeg' uses
+                direct ffmpeg subprocess encoding tuned for speed/stability. Defaults to 'legacy'.
         """
         super().__init__()
         if vcodec not in VALID_VIDEO_CODECS:
             raise ValueError(f"Invalid vcodec '{vcodec}'. Must be one of: {sorted(VALID_VIDEO_CODECS)}")
+        if video_encoding_backend not in VALID_VIDEO_ENCODING_BACKENDS:
+            raise ValueError(
+                f"Invalid video_encoding_backend '{video_encoding_backend}'. "
+                f"Must be one of: {sorted(VALID_VIDEO_ENCODING_BACKENDS)}"
+            )
         self.repo_id = repo_id
         self.root = Path(root) if root else HF_LEROBOT_HOME / repo_id
         self.image_transforms = image_transforms
@@ -697,6 +812,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.batch_encoding_size = batch_encoding_size
         self.episodes_since_last_encoding = 0
         self.vcodec = vcodec
+        self.video_encoding_backend = video_encoding_backend
 
         # Unused attributes
         self.image_writer = None
@@ -1223,9 +1339,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         if has_video_keys and not use_batched_encoding:
             num_cameras = len(self.meta.video_keys)
-            if parallel_encoding and num_cameras > 1:
-                # TODO(Steven): Ideally we would like to control the number of threads per encoding such that:
-                # num_cameras * num_threads = (total_cpu -1)
+            use_parallel = (
+                parallel_encoding
+                and num_cameras > 1
+                and self.video_encoding_backend == "legacy"
+            )
+            if use_parallel:
                 with concurrent.futures.ProcessPoolExecutor(max_workers=num_cameras) as executor:
                     future_to_key = {
                         executor.submit(
@@ -1235,10 +1354,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
                             self.root,
                             self.fps,
                             self.vcodec,
+                            self.video_encoding_backend,
                         ): video_key
                         for video_key in self.meta.video_keys
                     }
-
                     results = {}
                     for future in concurrent.futures.as_completed(future_to_key):
                         video_key = future_to_key[future]
@@ -1249,11 +1368,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
                             logging.error(f"Video encoding failed for {video_key}: {exc}")
                             raise exc
 
-                for video_key in self.meta.video_keys:
-                    temp_path = results[video_key]
-                    ep_metadata.update(
-                        self._save_episode_video(video_key, episode_index, temp_path=temp_path)
-                    )
+                    for video_key in self.meta.video_keys:
+                        temp_path = results[video_key]
+                        ep_metadata.update(
+                            self._save_episode_video(video_key, episode_index, temp_path=temp_path)
+                        )
             else:
                 for video_key in self.meta.video_keys:
                     ep_metadata.update(self._save_episode_video(video_key, episode_index))
@@ -1510,7 +1629,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
         Note: `encode_video_frames` is a blocking call. Making it asynchronous shouldn't speedup encoding,
         since video encoding with ffmpeg is already using multithreading.
         """
-        return _encode_video_worker(video_key, episode_index, self.root, self.fps, self.vcodec)
+        return _encode_video_worker(
+            video_key,
+            episode_index,
+            self.root,
+            self.fps,
+            self.vcodec,
+            self.video_encoding_backend,
+        )
 
     @classmethod
     def create(
@@ -1527,10 +1653,16 @@ class LeRobotDataset(torch.utils.data.Dataset):
         video_backend: str | None = None,
         batch_encoding_size: int = 1,
         vcodec: str = "libsvtav1",
+        video_encoding_backend: str = "legacy",
     ) -> "LeRobotDataset":
         """Create a LeRobot Dataset from scratch in order to record data."""
         if vcodec not in VALID_VIDEO_CODECS:
             raise ValueError(f"Invalid vcodec '{vcodec}'. Must be one of: {sorted(VALID_VIDEO_CODECS)}")
+        if video_encoding_backend not in VALID_VIDEO_ENCODING_BACKENDS:
+            raise ValueError(
+                f"Invalid video_encoding_backend '{video_encoding_backend}'. "
+                f"Must be one of: {sorted(VALID_VIDEO_ENCODING_BACKENDS)}"
+            )
         obj = cls.__new__(cls)
         obj.meta = LeRobotDatasetMetadata.create(
             repo_id=repo_id,
@@ -1548,6 +1680,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.batch_encoding_size = batch_encoding_size
         obj.episodes_since_last_encoding = 0
         obj.vcodec = vcodec
+        obj.video_encoding_backend = video_encoding_backend
 
         if image_writer_processes or image_writer_threads:
             obj.start_image_writer(image_writer_processes, image_writer_threads)
