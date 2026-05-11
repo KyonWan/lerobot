@@ -20,6 +20,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import cv2
+import numpy as np
 import torch
 import torchvision.transforms.functional as F  # type: ignore  # noqa: N812
 from tqdm import tqdm  # type: ignore
@@ -166,6 +167,7 @@ def convert_lerobot_dataset_to_cropped_lerobot_dataset(
     new_repo_id: str,
     new_dataset_root: str,
     resize_size: tuple[int, int] = (128, 128),
+    vcodec: str = "h264",
     push_to_hub: bool = False,
     task: str = "",
 ) -> LeRobotDataset:
@@ -195,13 +197,14 @@ def convert_lerobot_dataset_to_cropped_lerobot_dataset(
         robot_type=original_dataset.meta.robot_type,
         features=original_dataset.meta.info["features"],
         use_videos=len(original_dataset.meta.video_keys) > 0,
+        vcodec=vcodec,
     )
 
     # Update the metadata for every image key that will be cropped:
-    # (Here we simply set the shape to be the final resize_size.)
+    # Keep LeRobot image feature shape in HWC order: [H, W, C].
     for key in crop_params_dict:
         if key in new_dataset.meta.info["features"]:
-            new_dataset.meta.info["features"][key]["shape"] = [3] + list(resize_size)
+            new_dataset.meta.info["features"][key]["shape"] = [int(resize_size[0]), int(resize_size[1]), 3]
 
     # TODO:  Directly modify the mp4 video + meta info features, instead of recreating a dataset
     prev_episode_index = 0
@@ -223,6 +226,12 @@ def convert_lerobot_dataset_to_cropped_lerobot_dataset(
                 cropped = F.crop(value, top, left, height, width)
                 value = F.resize(cropped, resize_size)
                 value = value.clamp(0, 1)
+            # LeRobot feature metadata expects images in HWC; convert CHW tensors/arrays accordingly.
+            if "image" in key:
+                if isinstance(value, torch.Tensor) and value.ndim == 3 and value.shape[0] in (1, 3):
+                    value = value.permute(1, 2, 0).cpu().numpy()
+                elif isinstance(value, np.ndarray) and value.ndim == 3 and value.shape[0] in (1, 3):
+                    value = np.transpose(value, (1, 2, 0))
             if key.startswith("complementary_info") and isinstance(value, torch.Tensor) and value.dim() == 0:
                 value = value.unsqueeze(0)
             new_frame[key] = value
@@ -281,9 +290,45 @@ if __name__ == "__main__":
         default=None,
         help="The repository id for the new cropped and resized dataset. If not provided, it defaults to `repo_id` + '_cropped_resized'.",
     )
+    parser.add_argument(
+        "--tolerance-s",
+        type=float,
+        default=0.05,
+        help="Timestamp tolerance (seconds) when decoding video frames. Default 0.05; 1e-4 is often too "
+        "strict for H.264/GOP timing vs dataset timestamps.",
+    )
+    parser.add_argument(
+        "--video-backend",
+        type=str,
+        default=None,
+        help="Video decode backend for LeRobotDataset (e.g. 'pyav' or 'torchcodec').",
+    )
+    parser.add_argument(
+        "--resize-height",
+        type=int,
+        default=128,
+        help="Output image height after crop+resize.",
+    )
+    parser.add_argument(
+        "--resize-width",
+        type=int,
+        default=128,
+        help="Output image width after crop+resize.",
+    )
+    parser.add_argument(
+        "--vcodec",
+        type=str,
+        default="h264",
+        help="Video codec for output dataset encoding. Recommended for speed: h264.",
+    )
     args = parser.parse_args()
 
-    dataset = LeRobotDataset(repo_id=args.repo_id, root=args.root)
+    dataset = LeRobotDataset(
+        repo_id=args.repo_id,
+        root=args.root,
+        tolerance_s=args.tolerance_s,
+        video_backend=args.video_backend,
+    )
 
     images = get_image_from_lerobot_dataset(dataset)
     images = {k: v.cpu().permute(1, 2, 0).numpy() for k, v in images.items()}
@@ -304,8 +349,9 @@ if __name__ == "__main__":
 
     if args.new_repo_id:
         new_dataset_name = args.new_repo_id.split("/")[-1]
-        # Parent 1: HF user, Parent 2: HF LeRobot Home
-        new_dataset_root = dataset.root.parent.parent / new_dataset_name
+        # 与 `lerobot-record --dataset.root=/path/to/dataset` 一致：root 即为数据集目录时，
+        # 输出应写在同级的兄弟目录下，而不是误用 parent.parent（会把路径指到 `/` 等错误位置）。
+        new_dataset_root = dataset.root.parent / new_dataset_name
     else:
         new_dataset_root = Path(str(dataset.root) + "_cropped_resized")
 
@@ -314,7 +360,8 @@ if __name__ == "__main__":
         crop_params_dict=rois,
         new_repo_id=new_repo_id,
         new_dataset_root=new_dataset_root,
-        resize_size=(128, 128),
+        resize_size=(args.resize_height, args.resize_width),
+        vcodec=args.vcodec,
         push_to_hub=args.push_to_hub,
         task=args.task,
     )

@@ -16,6 +16,7 @@ try:
     import pyorbbecsdk as ob  # type: ignore
 except Exception as e:
     logging.info(f"Could not import pyorbbecsdk: {e}")
+    ob = None  # type: ignore[assignment]
 
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
@@ -143,6 +144,12 @@ class OrbbecCamera(Camera):
 
     def _get_device(self) -> "ob.Device":
         """Returns the Orbbec device specified by serial number or index."""
+        if ob is None:
+            raise ImportError(
+                "pyorbbecsdk is not installed (import failed; `ob` is undefined). "
+                "Install with: pip install pyorbbecsdk2 "
+                "(see lerobot/cameras/orbbec/README.md or Orbbec official docs)."
+            )
         ctx = ob.Context()
         ctx.set_logger_level(ob.OBLogLevel.NONE)
         device_list = ctx.query_devices()
