@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Multiprocessing queue helpers for RL. Named rl_queue to avoid shadowing stdlib `queue`."""
+
 import platform
 from contextlib import suppress
 from queue import Empty
