@@ -61,6 +61,14 @@ lerobot-record \
   --dataset.single_task="Grab and handover the red cube to the other arm"
 ```
 """
+try:
+    from lerobot_robot_rokae.lerobot_robot_rokae.record.xcore_sdk_preamble import (
+        maybe_init_xcore_sdk_before_realsense,
+    )
+
+    maybe_init_xcore_sdk_before_realsense()
+except ImportError:
+    pass
 
 import logging
 import time
