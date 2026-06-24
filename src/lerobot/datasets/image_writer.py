@@ -18,6 +18,7 @@ import queue
 import threading
 from pathlib import Path
 
+import cv2
 import numpy as np
 import PIL.Image
 import torch
@@ -68,19 +69,52 @@ def image_array_to_pil_image(image_array: np.ndarray, range_check: bool = True) 
     return PIL.Image.fromarray(image_array)
 
 
+def image_to_cv2_bgr(image: np.ndarray | PIL.Image.Image, range_check: bool = True) -> np.ndarray:
+    if isinstance(image, PIL.Image.Image):
+        image = np.array(image.convert("RGB"))
+    elif not isinstance(image, np.ndarray):
+        raise TypeError(f"Unsupported image type: {type(image)}")
+
+    if image.ndim != 3:
+        raise ValueError(f"The array has {image.ndim} dimensions, but 3 is expected for an image.")
+
+    if image.shape[0] == 3:
+        image = image.transpose(1, 2, 0)
+    elif image.shape[-1] != 3:
+        raise NotImplementedError(
+            f"The image has {image.shape[-1]} channels, but 3 is required for now."
+        )
+
+    if image.dtype != np.uint8:
+        if range_check:
+            max_ = image.max().item()
+            min_ = image.min().item()
+            if max_ > 1.0 or min_ < 0.0:
+                raise ValueError(
+                    "The image data type is float, which requires values in the range [0.0, 1.0]. "
+                    f"However, the provided range is [{min_}, {max_}]. Please adjust the range or "
+                    "provide a uint8 image with values in the range [0, 255]."
+                )
+
+        image = (image * 255).astype(np.uint8)
+
+    image = np.ascontiguousarray(image)
+    return cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
+
 def write_image(image: np.ndarray | PIL.Image.Image, fpath: Path, compress_level: int = 1):
     """
     Saves a NumPy array or PIL Image to a file.
 
     This function handles both NumPy arrays and PIL Image objects, converting
-    the former to a PIL Image before saving. It includes error handling for
+    them to OpenCV's BGR layout before saving. It includes error handling for
     the save operation.
 
     Args:
         image (np.ndarray | PIL.Image.Image): The image data to save.
         fpath (Path): The destination file path for the image.
         compress_level (int, optional): The compression level for the saved
-            image, as used by PIL.Image.save(). Defaults to 1.
+            image, as used by OpenCV's PNG writer. Defaults to 1.
             Refer to: https://github.com/huggingface/lerobot/pull/2135
             for more details on the default value rationale.
 
@@ -93,13 +127,10 @@ def write_image(image: np.ndarray | PIL.Image.Image, fpath: Path, compress_level
         fails for any reason.
     """
     try:
-        if isinstance(image, np.ndarray):
-            img = image_array_to_pil_image(image)
-        elif isinstance(image, PIL.Image.Image):
-            img = image
-        else:
-            raise TypeError(f"Unsupported image type: {type(image)}")
-        img.save(fpath, compress_level=compress_level)
+        img = image_to_cv2_bgr(image)
+        success = cv2.imwrite(str(fpath), img, [cv2.IMWRITE_PNG_COMPRESSION, compress_level])
+        if not success:
+            raise RuntimeError("cv2.imwrite returned False")
     except Exception as e:
         print(f"Error writing image {fpath}: {e}")
 

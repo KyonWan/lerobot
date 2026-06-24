@@ -580,7 +580,8 @@ def _encode_video_worker(
     frame_dur = f"{1/fps:.10f}"
     with open(concat_list, "w") as f:
         for fp in frame_files:
-            f.write(f"file '{fp}'\nduration {frame_dur}\n")
+            escaped_fp = Path(fp).resolve().as_posix().replace("'", "'\\''")
+            f.write(f"file '{escaped_fp}'\nduration {frame_dur}\n")
 
     # Ensure ffmpeg is not constrained by the parent's CPU affinity (e.g., taskset -c 4),
     # while keeping the rest of the Python process pinned if desired.
