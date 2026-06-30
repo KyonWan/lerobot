@@ -63,7 +63,7 @@ lerobot-record \
 ```
 """
 try:
-    from lerobot_robot_rokae.lerobot_robot_rokae.record.xcore_sdk_preamble import (
+    from lerobot_robot_rokae.record.xcore_sdk_preamble import (
         maybe_init_xcore_sdk_before_realsense,
     )
 
@@ -154,7 +154,7 @@ from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
 # rokae / spacemouse 支持通过可选插件注入，便于后续与官方脚本同步
 try:
-    from lerobot_robot_rokae.lerobot_robot_rokae.record.rokae_record_plugin import (
+    from lerobot_robot_rokae.record.rokae_record_plugin import (
         maybe_make_rokae_pipelines,
         reset_robot_and_grippers,
     )
