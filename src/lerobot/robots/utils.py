@@ -1,4 +1,5 @@
 # Copyright 2024 The HuggingFace Inc. team. All rights reserved.
+# Modified by ROKAE Robotics in 2026.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -73,7 +74,7 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
 
         return MockRobot(config)
     elif config.type == "rokae_robot":
-        from lerobot_robot_rokae.lerobot_robot_rokae.devices.rokae_robot.rokae_robot import RokaeRobot
+        from lerobot_robot_rokae.devices.rokae_robot.rokae_robot import RokaeRobot
 
         return RokaeRobot(config)
     else:

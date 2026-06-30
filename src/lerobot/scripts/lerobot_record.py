@@ -1,4 +1,5 @@
 # Copyright 2024 The HuggingFace Inc. team. All rights reserved.
+# Modified by ROKAE Robotics in 2026.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -62,7 +63,7 @@ lerobot-record \
 ```
 """
 try:
-    from lerobot_robot_rokae.lerobot_robot_rokae.record.xcore_sdk_preamble import (
+    from lerobot_robot_rokae.record.xcore_sdk_preamble import (
         maybe_init_xcore_sdk_before_realsense,
     )
 
@@ -76,6 +77,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from pprint import pformat
 from typing import Any
+
+import numpy as np
+from scipy.spatial.transform import Rotation as R
 
 from lerobot.cameras import (  # noqa: F401
     CameraConfig,  # noqa: F401
@@ -151,9 +155,25 @@ from lerobot.utils.utils import (
 )
 from lerobot.utils.visualization_utils import init_rerun, log_rerun_data
 
+
+@dataclass(frozen=True)
+class _RecordLoopTiming:
+    dt_s: float
+    target_s: float
+    phases_ms: tuple[tuple[str, float], ...]
+
+    @property
+    def is_slow(self) -> bool:
+        return self.dt_s > self.target_s
+
+    def __str__(self) -> str:
+        phases = ", ".join(f"{name}={elapsed_ms:.1f}ms" for name, elapsed_ms in self.phases_ms)
+        return f"dt_s={self.dt_s:.4f}s, target={self.target_s:.4f}s: {phases}"
+
+
 # rokae / spacemouse 支持通过可选插件注入，便于后续与官方脚本同步
 try:
-    from lerobot_robot_rokae.lerobot_robot_rokae.record.rokae_record_plugin import (
+    from lerobot_robot_rokae.record.rokae_record_plugin import (
         maybe_make_rokae_pipelines,
         reset_robot_and_grippers,
     )
@@ -162,9 +182,6 @@ except ImportError:
     # 如果插件不可用，提供 no-op 占位函数，避免调用处报错
     def reset_robot_and_grippers(robot, teleop, teleop_action_processor):  # type: ignore
         pass
-
-import numpy as np
-from scipy.spatial.transform import Rotation as R
 
 @dataclass
 class DatasetRecordConfig:
@@ -239,9 +256,9 @@ class RecordConfig:
     play_sounds: bool = True
     # Resume recording on an existing dataset.
     resume: bool = False
-    # When True, log slow loop stats every second even when loop is not slow (for periodic monitoring).
-    # When False, only log when loop exceeds target frame time.
-    log_slow_loop_periodically: bool = False
+    # When True, also log periodic loop timing stats once per second for monitoring.
+    # Slow loops are always logged immediately as warnings.
+    log_loop_timing_periodically: bool = False
 
     def __post_init__(self):
         # HACK: We parse again the cli args here to get the pretrained path if there was one.
@@ -315,7 +332,7 @@ def record_loop(
     single_task: str | None = None,
     display_data: bool = False,
     display_compressed_images: bool = False,
-    log_slow_loop_periodically: bool = False,
+    log_loop_timing_periodically: bool = False,
 ):
     if dataset is not None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
@@ -353,6 +370,9 @@ def record_loop(
 
     timestamp = 0
     start_episode_t = time.perf_counter()
+    target_loop_s = 1.0 / fps
+    loop_timing_log_interval_s = 1.0
+    next_loop_timing_log_t = start_episode_t + loop_timing_log_interval_s
     while timestamp < control_time_s:
         start_loop_t = time.perf_counter()
         t0 = start_loop_t
@@ -448,30 +468,37 @@ def record_loop(
             )
         t9 = time.perf_counter()
 
-        dt_s = time.perf_counter() - start_loop_t
-
-        # 性能分析：循环超时时记录各步骤耗时；若启用 log_slow_loop_periodically 则每秒也记录一次
-        loop_is_slow = dt_s > 1.0 / fps
-        crossed_second_boundary = int(time.perf_counter() - start_episode_t) != int(
-            time.perf_counter() - start_episode_t - dt_s
+        now_t = time.perf_counter()
+        dt_s = now_t - start_loop_t
+        loop_timing = _RecordLoopTiming(
+            dt_s=dt_s,
+            target_s=target_loop_s,
+            phases_ms=(
+                ("get_obs", (t2 - t1) * 1000),
+                ("obs_proc", (t3 - t2) * 1000),
+                ("build_frame", (t4 - t3) * 1000),
+                ("get_action_total", (t5 - t4) * 1000),
+                ("get_action_core", (t4_proc - t4_get) * 1000),
+                ("get_action_pipe", (t5 - t4_proc) * 1000),
+                ("action_proc", (t6 - t5) * 1000),
+                ("send_action", (t7 - t6) * 1000),
+                ("add_frame", (t8 - t7) * 1000),
+                ("log_rerun", (t9 - t8) * 1000),
+            ),
         )
-        should_log_slow_loop = loop_is_slow or (log_slow_loop_periodically and crossed_second_boundary)
-        if should_log_slow_loop:
+
+        if loop_timing.is_slow:
             logging.warning(
-                f"Slow loop (dt_s={dt_s:.4f}s, target={1/fps:.4f}s): "
-                f"get_obs={(t2-t1)*1000:.1f}ms, "
-                f"obs_proc={(t3-t2)*1000:.1f}ms, "
-                f"build_frame={(t4-t3)*1000:.1f}ms, "
-                f"get_action_total={(t5-t4)*1000:.1f}ms, "
-                f"get_action_core={(t4_proc-t4_get)*1000:.1f}ms, "
-                f"get_action_pipe={(t5-t4_proc)*1000:.1f}ms, "
-                f"action_proc={(t6-t5)*1000:.1f}ms, "
-                f"send_action={(t7-t6)*1000:.1f}ms, "
-                f"add_frame={(t8-t7)*1000:.1f}ms, "
-                f"log_rerun={(t9-t8)*1000:.1f}ms"
+                "Slow record loop: %s",
+                loop_timing,
             )
 
-        precise_sleep(max(1 / fps - dt_s, 0.0))
+        if log_loop_timing_periodically and now_t >= next_loop_timing_log_t:
+            logging.info("Record loop timing: %s", loop_timing)
+            while next_loop_timing_log_t <= now_t:
+                next_loop_timing_log_t += loop_timing_log_interval_s
+
+        precise_sleep(max(target_loop_s - dt_s, 0.0))
 
         timestamp = time.perf_counter() - start_episode_t
 
@@ -605,7 +632,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                     single_task=cfg.dataset.single_task,
                     display_data=cfg.display_data,
                     display_compressed_images=display_compressed_images,
-                    log_slow_loop_periodically=cfg.log_slow_loop_periodically,
+                    log_loop_timing_periodically=cfg.log_loop_timing_periodically,
                 )
 
                 # Execute a few seconds without recording to give time to manually reset the environment
@@ -634,7 +661,7 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
                         control_time_s=cfg.dataset.reset_time_s,
                         single_task=cfg.dataset.single_task,
                         display_data=cfg.display_data,
-                        log_slow_loop_periodically=cfg.log_slow_loop_periodically,
+                        log_loop_timing_periodically=cfg.log_loop_timing_periodically,
                     )
 
                 if events["rerecord_episode"]:

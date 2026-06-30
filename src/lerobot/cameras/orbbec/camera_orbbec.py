@@ -1,3 +1,5 @@
+# Modified by ROKAE Robotics in 2026.
+
 """
 Provides the OrbbecCamera class for capturing frames from Orbbec depth cameras
 (e.g., Femto Bolt, Femto Mega, Astra series).
