@@ -1,3 +1,5 @@
+<!-- Modified by ROKAE Robotics in 2026. -->
+
 # Orbbec 相机
 
 目前测试使用的相机型号：**Orbbec Gemini 2** 和 **Orbbec Gemini 336L**。
