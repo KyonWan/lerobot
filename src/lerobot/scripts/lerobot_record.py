@@ -175,12 +175,17 @@ class _RecordLoopTiming:
 try:
     from lerobot_robot_rokae.record.rokae_record_plugin import (
         maybe_make_rokae_pipelines,
+        maybe_record_reset_joint_pos,
         reset_robot_and_grippers,
     )
 except ImportError:
     maybe_make_rokae_pipelines = None
+
     # 如果插件不可用，提供 no-op 占位函数，避免调用处报错
     def reset_robot_and_grippers(robot, teleop, teleop_action_processor):  # type: ignore
+        pass
+
+    def maybe_record_reset_joint_pos(dataset, robot):  # type: ignore
         pass
 
 @dataclass
@@ -606,6 +611,9 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
         robot.connect()
         if teleop is not None:
             teleop.connect()
+
+        # 将 server yaml 中的 reset_joint_pos（起始点）写入 meta/info.json，整次录制只记一次
+        maybe_record_reset_joint_pos(dataset, robot)
 
         listener, events = init_keyboard_listener()
 

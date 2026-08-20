@@ -14,8 +14,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Groot policy package.
+
+Importing ``GrootConfig`` must not pull modeling deps (diffusers / transformers).
+Heavy symbols are resolved lazily via ``__getattr__``.
+"""
+
 from .configuration_groot import GrootConfig
-from .modeling_groot import GrootPolicy
-from .processor_groot import make_groot_pre_post_processors
 
 __all__ = ["GrootConfig", "GrootPolicy", "make_groot_pre_post_processors"]
+
+
+def __getattr__(name: str):
+    if name == "GrootPolicy":
+        from .modeling_groot import GrootPolicy
+
+        return GrootPolicy
+    if name == "make_groot_pre_post_processors":
+        from .processor_groot import make_groot_pre_post_processors
+
+        return make_groot_pre_post_processors
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
